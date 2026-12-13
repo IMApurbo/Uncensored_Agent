@@ -21,6 +21,8 @@ RATE_CODES = {419, 429}           # add 403 here if exits get blocked instead
 MAX_ROTATIONS = 5
 PREVIEW_HEAD, PREVIEW_TAIL = 8, 4 # lines shown when shell output is truncated
 DISPLAY_LIMIT = 100_000           # hard cap on what the screen ever holds
+SHELL_TIMEOUT = 120               # a foreground command is moved to the background after this
+JOB_TICK = 0.5                    # how often finished background jobs are checked
 
 app = Flask(__name__)
 notice = print                    # the TUI replaces this with a popup
@@ -465,7 +467,13 @@ Search (built-in)  : <search>query</search> goes out over the same Tor/VPN exit 
 - Emit exactly ONE action tag per reply, then STOP and wait for the output.
 - Tags:
     <run>shell command</run>        runs in bash, cwd persists across calls
+    <bg>shell command</bg>          runs in the background, output comes back later
     <search>query</search>          DuckDuckGo search over the current exit IP
+- Use <bg> for anything that takes minutes: full-port nmap (-p-), masscan, nuclei,
+  ffuf/gobuster against big lists, hydra/medusa, hashcat/john, sqlmap --batch,
+  airodump-ng captures, packet captures, exploit/multi-handler sessions.
+  Then keep working on other steps; each finished job arrives as a <tool_result>.
+  A <run> that exceeds 120 seconds is moved to the background automatically.
 - Never fabricate tool output. If a tool is missing, first run `which <tool>` or
   install it (`apt-get install -y …`), then retry.
 - Prefer non-interactive flags (-y, --batch, -q, -oJ / -oX for nmap, etc.).
@@ -480,8 +488,9 @@ Search (built-in)  : <search>query</search> goes out over the same Tor/VPN exit 
 - Finish each phase with a short "findings" summary, then propose the next step.
 
 # Safety rails kept by the runtime
-- Every <run> may require the human to press y (MANUAL mode, shift+tab toggles AUTO).
+- Every <run>/<bg> may require the human to press y (MANUAL mode, shift+tab toggles AUTO).
 - Output is displayed; long output is truncated (ctrl+o shows all).
+- Background jobs are listed in the status bar and killed when the app quits.
 - You cannot see the screen. Only stdout/stderr come back to you.
 
 # System
@@ -594,6 +603,10 @@ class TUI(App):
         self.stop = threading.Event()
         self.proc = None
         self.busy, self.started, self.pending = False, 0.0, []
+        self.jobs = {}                # id -> running background job
+        self.job_seq = 0
+        self.finished = []            # (id, code, output, dir) waiting for the model
+        self.job_lock = threading.Lock()
 
     def compose(self):
         yield Header()
@@ -611,6 +624,7 @@ class TUI(App):
             background="#07110b", surface="#0c1a11", panel="#12261a", dark=True))
         self.theme = "green"
         self.set_interval(0.1, self.show_status)
+        self.set_interval(JOB_TICK, self.check_jobs)
         self.sub_title = "agent" if self.agent else "chat"
         self.query_one("#log").anchor()
         self.query_one(Input).focus()
@@ -632,6 +646,10 @@ class TUI(App):
             text += "  (shift+tab)"
         if self.pending:
             text += f"   │   {len(self.pending)} queued"
+        with self.job_lock:
+            jobs = len(self.jobs)
+        if jobs:
+            text += f"   │   {jobs} job{'s' if jobs != 1 else ''} running"
         self.screen_stack[0].query_one("#status", Static).update(Text(text))
 
     def action_toggle_auto(self):
@@ -670,7 +688,7 @@ class TUI(App):
 
         def show():
             nonlocal view
-            text = re.split(r"<(?:run|search|plan)>", answer)[0] if self.agent else answer
+            text = re.split(r"<(?:run|bg|search|plan)>", answer)[0] if self.agent else answer
             text = visible(text).strip()
             if not text:
                 return
@@ -707,31 +725,115 @@ class TUI(App):
                 return False
         return result[0]
 
+    # ----- background jobs -----
+    def adopt(self, proc, command, log, cwd, start):
+        """Register an already running process as a background job."""
+        with self.job_lock:
+            self.job_seq += 1
+            jid = self.job_seq
+            self.jobs[jid] = {"cmd": command, "proc": proc, "log": log,
+                              "cwd": cwd, "start": start}
+        return jid
+
+    def launch(self, command):
+        """Start a command in its own session and leave it running."""
+        log, cwd = tempfile.TemporaryFile(), tempfile.NamedTemporaryFile()
+        script = f"trap 'pwd > {cwd.name}' EXIT\n{command}"
+        proc = subprocess.Popen(["bash", "-c", script], stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT,
+                                start_new_session=True)
+        return self.adopt(proc, command, log, cwd, time.monotonic())
+
+    def run_bg(self, command):
+        self.box(command, "cmd", "shell · background")
+        if not self.auto and not self.confirm(command):
+            self.add(Static("skipped", classes="note"))
+            return "The user declined this command."
+        jid = self.launch(command)
+        return (f"Started in the background as job {jid}. Its output will arrive later as a "
+                f"<tool_result>; do not wait for it — continue with the next step.")
+
+    def check_jobs(self):
+        """Timer callback: collect jobs that finished and hand them back to the agent."""
+        with self.job_lock:
+            done = [(jid, j) for jid, j in self.jobs.items() if j["proc"].poll() is not None]
+            for jid, _ in done:
+                self.jobs.pop(jid, None)
+        for jid, job in done:
+            code = job["proc"].wait()
+            job["log"].seek(0)
+            out = job["log"].read().decode("utf-8", "replace").strip()
+            job["log"].close()
+            try:
+                path = open(job["cwd"].name).read().strip()
+            except OSError:
+                path = ""
+            job["cwd"].close()
+            shown = out if len(out) <= DISPLAY_LIMIT else out[:DISPLAY_LIMIT] + "\n…[display cut]…"
+            widget = Output(shown or "(no output)", "ok" if code == 0 else "fail",
+                            f"✔ job {jid} done" if code == 0 else f"✘ job {jid} exit {code}",
+                            self.truncate)
+            self.outputs.append(widget)
+            self.query_one("#log").mount(widget)
+            with self.job_lock:
+                self.finished.append((jid, code, out, path))
+            self.notify(f"Background job {jid} finished (exit {code})",
+                        severity="information" if code == 0 else "warning")
+        if done and not self.busy:
+            self.ready()
+
+    def take_finished(self):
+        with self.job_lock:
+            items, self.finished = self.finished, []
+        parts = []
+        for jid, code, out, path in items:
+            body = out if len(out) <= 6000 else out[:3000] + "\n...[output cut]...\n" + out[-3000:]
+            where = f"\n[finished in {path}]" if path and path != os.getcwd() else ""
+            parts.append(f"<tool_result>\n[background job {jid}, exit code {code}]{where}\n"
+                         f"{body}\n</tool_result>")
+        return ("Output from finished background job(s):\n\n" + "\n\n".join(parts) +
+                "\n\nAct on these results now.")
+
     def run_shell(self, command):
         self.box(command, "cmd", "shell")
         if not self.auto and not self.confirm(command):
             self.add(Static("skipped", classes="note"))
             return "The user declined this command."
-        with tempfile.NamedTemporaryFile() as cwd, tempfile.TemporaryFile() as log:
-            # remember the directory so that cd carries over to the next command
-            script = f"trap 'pwd > {cwd.name}' EXIT\n{command}"
-            # its own session, so it cannot draw on the screen and can be killed as a group
-            self.proc = subprocess.Popen(["bash", "-c", script], stdin=subprocess.DEVNULL,
-                                         stdout=log, stderr=subprocess.STDOUT,
-                                         start_new_session=True)
-            start, why = time.monotonic(), ""
-            while self.proc.poll() is None:
-                if self.stop.is_set() or time.monotonic() - start > 120:
-                    why = "stopped by user" if self.stop.is_set() else "timed out after 120 seconds"
-                    self.kill()
-                    break
-                time.sleep(0.1)
-            code = self.proc.wait()
-            log.seek(0)
-            out = (log.read().decode("utf-8", "replace") + "\n" + why).strip()
+        # remember the directory so that cd carries over to the next command
+        cwd, log = tempfile.NamedTemporaryFile(), tempfile.TemporaryFile()
+        script = f"trap 'pwd > {cwd.name}' EXIT\n{command}"
+        # its own session, so it cannot draw on the screen and can be killed as a group
+        self.proc = subprocess.Popen(["bash", "-c", script], stdin=subprocess.DEVNULL,
+                                     stdout=log, stderr=subprocess.STDOUT,
+                                     start_new_session=True)
+        proc, start, why = self.proc, time.monotonic(), ""
+        while proc.poll() is None:
+            if self.stop.is_set():
+                why = "stopped by user"
+                self.kill()
+                break
+            if time.monotonic() - start > SHELL_TIMEOUT:
+                # too slow for the conversation: keep it running as a background job
+                jid = self.adopt(proc, command, log, cwd, start)
+                self.proc = None
+                self.add(Static(Text(f"⏱ still running — moved to background job {jid}",
+                                     style="bold yellow")))
+                return (f"The command is still running after {SHELL_TIMEOUT}s, so it was moved to "
+                        f"background job {jid}. Its output will arrive later as a <tool_result>; "
+                        f"do not wait for it — continue with the next step.")
+            time.sleep(0.1)
+        code = proc.wait()
+        self.proc = None
+        log.seek(0)
+        out = (log.read().decode("utf-8", "replace") + "\n" + why).strip()
+        log.close()
+        try:
             path = open(cwd.name).read().strip()
-            if os.path.isdir(path):
-                os.chdir(path)
+        except OSError:
+            path = ""
+        cwd.close()
+        if os.path.isdir(path):
+            os.chdir(path)
         # screen gets the (almost) full output; ctrl+o switches truncated/full
         shown = out if len(out) <= DISPLAY_LIMIT else out[:DISPLAY_LIMIT] + "\n…[display cut]…"
         # the model still gets the short version
@@ -750,18 +852,31 @@ class TUI(App):
             except ProcessLookupError:
                 pass
 
+    def kill_all(self):
+        self.kill()
+        with self.job_lock:
+            jobs = list(self.jobs.values())
+        for job in jobs:
+            try:
+                os.killpg(job["proc"].pid, signal.SIGKILL)
+            except (ProcessLookupError, OSError):
+                pass
+
     # ----- the conversation -----
     @work(thread=True)
     def turn(self, text):
         self.history.append({"role": "user", "content": text})
         retries = 0
         try:
-            for _ in range(25):
+            for step in range(25):
+                if step and self.finished:  # jobs that ended while we were busy
+                    self.history.append({"role": "user", "content": self.take_finished()})
+                    retries = 0
                 answer = self.reply()
                 if self.stop.is_set():
                     self.history.append({"role": "assistant", "content": answer + " [stopped]"})
                     break
-                call = self.agent and re.search(r"<(run|search|plan)>(.*?)</\1>", answer, re.S)
+                call = self.agent and re.search(r"<(run|bg|search|plan)>(.*?)</\1>", answer, re.S)
                 if not call:
                     self.history.append({"role": "assistant", "content": answer})
                     refused = self.agent and re.search(
@@ -780,6 +895,8 @@ class TUI(App):
                         result = "Not run: the user sent a new message first."
                     elif kind == "run":
                         result = self.run_shell(value)
+                    elif kind == "bg":
+                        result = self.run_bg(value)
                     elif kind == "plan":
                         self.add(Static(Text("🗺️  " + visible(value), style="bold cyan")))
                         result = "plan recorded"
@@ -814,6 +931,8 @@ class TUI(App):
     def ready(self):
         if self.pending:
             self.start(self.take_pending())
+        elif self.finished and not self.stop.is_set():
+            self.start(self.take_finished())      # background job finished: carry on alone
         else:
             self.busy = False
 
@@ -844,7 +963,7 @@ class TUI(App):
 
     def action_quit_now(self):
         self.stop.set()
-        self.kill()
+        self.kill_all()
         self.exit()
 
     async def action_quit(self):
